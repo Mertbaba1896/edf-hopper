@@ -13,12 +13,17 @@ sonra yavaşça inip motoru keser. Bu sırada:
 Böylece config.h'yi değiştirip roketi riske atmadan "bu ayarla devrilir mi?"
 sorusuna cevap alabilirsin.
 
+Yükseklik kontrolü de roketteki koddur (roket/src/alt_hold.h): simülasyonda pilot,
+kumandadaki pot'u 0,5. saniyede kaldırır, 6. saniyede en alta indirir; gerisini
+roketin yükseklik tutma kodu yapar.
+
 Kullanım:
     pip install numpy matplotlib
     python inis_simulasyonu.py                 # varsayılan senaryo, grafik kaydeder
     python inis_simulasyonu.py --ruzgar 0      # rüzgârsız
     python inis_simulasyonu.py --kutle 0.7     # daha ağır roket
     python inis_simulasyonu.py --goster        # grafiği pencerede de aç
+    python inis_simulasyonu.py --sensor-kaybi 4  # 4. saniyede mesafe sensörü bozulsun
 
 Basitleştirme: Hareket tek bir düzlemde hesaplanır (yükseklik + yana kayma +
 pitch). Roll ekseni simetrik olduğu için aynı şekilde davranır; yaw yok sayılır.
@@ -115,55 +120,137 @@ class ComplementaryFilter:
         return self.angle
 
 
-class AltitudeController:
-    """
-    Yükseklik kontrolü (henüz roketin kodunda yok, README'deki "sonraki adım").
-    Simülasyonda doğru çalıştığını görünce firmware'e eklenebilir.
-    """
+class HeightEstimator:
+    """roket/src/alt_hold.h içindeki HeightEstimator'ın birebir kopyası."""
 
-    def __init__(self, hover_guess, kp=350.0, ki=150.0, kd=250.0):
-        self.hover_guess = hover_guess  # havada durmak için tahmini gaz
-        self.kp, self.ki, self.kd = kp, ki, kd
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.height_m = 0.0
+        self.vz = 0.0
+        self.last_ms = 0
+        self.valid = False
+        self.ground_count = 0
+
+    def predict(self, acc_vert, dt):
+        if not self.valid:
+            return
+        self.height_m += self.vz * dt
+        self.vz += acc_vert * dt
+
+    def add_sample(self, raw_mm, tilt_cos, now_ms):
+        h = (raw_mm - self.cfg["TOF_GROUND_OFFSET_MM"]) / 1000.0 * tilt_cos
+        dt = (now_ms - self.last_ms) / 1000.0
+        if not self.valid or dt > 0.5:
+            self.height_m = h
+            self.vz = 0.0
+        elif dt > 0.005:
+            r = h - self.height_m
+            self.height_m += self.cfg["ALT_EST_ALPHA"] * r
+            self.vz += self.cfg["ALT_EST_BETA"] / dt * r
+        self.last_ms = now_ms
+        self.valid = True
+        self.ground_count = min(self.ground_count + 1, 100) if h < self.cfg["ALT_GROUND_M"] else 0
+
+    def fresh(self, now_ms):
+        return self.valid and (now_ms - self.last_ms) < self.cfg["ALT_SENSOR_TIMEOUT_MS"]
+
+    def on_ground(self):
+        return self.ground_count >= self.cfg["ALT_GROUND_SAMPLES"]
+
+
+class AltHold:
+    """roket/src/alt_hold.h içindeki AltHold'un birebir kopyası."""
+
+    def __init__(self, cfg):
+        self.c = cfg
+        self.target_m = 0.0
         self.integral = 0.0
+        self.landed = True
 
-    def update(self, target_m, height_m, vz_est, dt, airborne):
-        err = target_m - height_m
-        if airborne:
-            self.integral += err * self.ki * dt
-            self.integral = max(-200.0, min(200.0, self.integral))
-        return self.hover_guess + self.kp * err + self.integral - self.kd * vz_est
+    def update(self, pilot_m, h: HeightEstimator, dt):
+        c = self.c
+        want_land = pilot_m < c["ALT_LAND_PILOT_M"]
+        if self.landed:
+            if pilot_m < c["ALT_TAKEOFF_PILOT_M"]:
+                return 0.0
+            self.landed = False
+            self.target_m = h.height_m
+            self.integral = 0.0
+
+        goal = -0.05 if want_land else min(pilot_m, c["ALT_MAX_M"])
+        down_rate = c["ALT_SLOW_RATE"] if self.target_m < c["ALT_SLOW_HEIGHT"] else c["ALT_DESCENT_RATE"]
+        if goal > self.target_m:
+            self.target_m = min(goal, self.target_m + c["ALT_CLIMB_RATE"] * dt)
+        else:
+            self.target_m = max(goal, self.target_m - down_rate * dt)
+
+        if want_land and self.target_m < 0.10 and h.on_ground():
+            self.landed = True
+            self.integral = 0.0
+            return 0.0
+
+        err = self.target_m - h.height_m
+        if h.height_m > 0.03:
+            self.integral += err * c["ALT_KI"] * dt
+            self.integral = max(-c["ALT_I_LIMIT"], min(c["ALT_I_LIMIT"], self.integral))
+        return c["HOVER_THROTTLE"] + c["ALT_KP"] * err + self.integral - c["ALT_KD"] * h.vz
+
+    def learned_hover(self):
+        return self.c["HOVER_THROTTLE"] + self.integral
+
+    def resync_target(self, height_m):
+        self.target_m = height_m
+
+
+class BlindDescent:
+    """roket/src/alt_hold.h içindeki BlindDescent'in birebir kopyası."""
+
+    def __init__(self, cfg):
+        self.c = cfg
+        self.vz = self.hover = self.integral = 0.0
+        self.deadline_ms = 0
+
+    def start(self, last_height_m, last_vz, hover_throttle, now_ms):
+        self.vz = last_vz
+        self.hover = hover_throttle
+        self.integral = 0.0
+        worst_h = max(last_height_m, 0.0) + max(last_vz, 0.0) * 1.0
+        secs = worst_h / self.c["ALT_BLIND_RATE"] + self.c["ALT_BLIND_EXTRA_S"]
+        self.deadline_ms = now_ms + int(secs * 1000)
+
+    def update(self, acc_vert, dt):
+        c = self.c
+        self.vz += acc_vert * dt
+        err = -c["ALT_BLIND_RATE"] - self.vz
+        self.integral += err * c["ALT_BLIND_KI"] * dt
+        self.integral = max(-c["ALT_I_LIMIT"], min(c["ALT_I_LIMIT"], self.integral))
+        return self.hover + c["ALT_BLIND_KP"] * err + self.integral
+
+    def expired(self, now_ms):
+        return now_ms >= self.deadline_ms
 
 
 # ---------------------------------------------------------------------------
-# Görev planı: yükseklik hedefi zamana göre
+# Pilotun kumandadaki hareketi (yükseklik modunda pot = hedef yükseklik)
 # ---------------------------------------------------------------------------
-def target_height(t, hover_h, climb_end=2.5, hover_end=6.0, descent_speed=0.25):
-    if t < 0.5:
-        return 0.0
-    if t < climb_end:
-        # Yumuşak kalkış (S eğrisi)
-        s = (t - 0.5) / (climb_end - 0.5)
-        return hover_h * (3 * s**2 - 2 * s**3)
-    if t < hover_end:
-        return hover_h
-    # İniş: önce hızlı, yere 20 cm kala yavaşla (Falcon 9 da son anda yavaşlar)
-    slow_h, slow_speed = 0.20, 0.08
-    h = hover_h - descent_speed * (t - hover_end)
-    if h > slow_h:
-        return h
-    t_slow = hover_end + (hover_h - slow_h) / descent_speed
-    return max(-0.05, slow_h - slow_speed * (t - t_slow))
+def pilot_target(t, hover_h, takeoff_t=0.5, land_t=6.0):
+    """0,5. saniyede pot'u hover_h'ye kaldır, 6. saniyede en alta indir."""
+    return hover_h if takeoff_t <= t < land_t else 0.0
 
 
 # ---------------------------------------------------------------------------
 # Simülasyon
 # ---------------------------------------------------------------------------
 def simulate(rocket: Rocket, cfg: dict, hover_h=1.0, wind_n=0.4, init_tilt=5.0,
-             t_end=None, seed=1):
+             t_end=None, seed=1, tof_loss_t=None):
     rng = np.random.default_rng(seed)
+    if hover_h > cfg["ALT_MAX_M"]:
+        print(f"Not: hedef {hover_h} m, ALT_MAX_M={cfg['ALT_MAX_M']} ile sınırlandı.")
+        hover_h = cfg["ALT_MAX_M"]
     if t_end is None:
         # kalkış + havada durma + hızlı iniş + yavaş iniş + 2 sn pay
-        t_end = 6.0 + max(0.0, hover_h - 0.20) / 0.25 + 0.25 / 0.08 + 2.0
+        t_end = (6.0 + max(0.0, hover_h - cfg["ALT_SLOW_HEIGHT"]) / cfg["ALT_DESCENT_RATE"]
+                 + (cfg["ALT_SLOW_HEIGHT"] + 0.05) / cfg["ALT_SLOW_RATE"] + 2.0)
 
     phys_dt = 0.001                         # fizik adımı: 1 ms
     ctrl_dt = 1.0 / cfg["LOOP_HZ"]          # kontrol döngüsü (250 Hz)
@@ -175,9 +262,13 @@ def simulate(rocket: Rocket, cfg: dict, hover_h=1.0, wind_n=0.4, init_tilt=5.0,
     max_vane = cfg["MAX_VANE_DEG"]
     thr_limit = cfg["THROTTLE_LIMIT"]
 
-    # Gerçek hover gazını bilmiyoruz; tahminimiz %10 yanlış olsun (gerçekçi).
+    # Roketin gerçekte havada durduğu gaz. Firmware bunu bilmez; config.h'deki
+    # HOVER_THROTTLE tahminiyle başlar ve integral ile kendisi düzeltir.
     true_hover = 1000 * math.sqrt(rocket.mass * G / (rocket.max_thrust_kg * G))
-    alt = AltitudeController(hover_guess=true_hover * 0.9)
+    height_est = HeightEstimator(cfg)
+    alt = AltHold(cfg)
+    blind_descent = BlindDescent(cfg)
+    blind = False
 
     # Durum değişkenleri
     x = vx = 0.0                 # yana konum / hız
@@ -188,9 +279,11 @@ def simulate(rocket: Rocket, cfg: dict, hover_h=1.0, wind_n=0.4, init_tilt=5.0,
     vane_cmd = vane_act = 0.0    # derece
     throttle_cmd = 0.0
     gyro_bias = rng.normal(0, 0.1)  # kalibrasyondan sonra kalan küçük hata (°/s)
+    acc_bias = rng.normal(0, 0.01)  # ivmeölçerin küçük ölçüm hatası (g)
+    # Firmware, roket yerde DISARMED beklerken "1 g" değerini öğrenir (acc_ref_g).
+    # Toplam ivme büyüklüğü kullanılır, böylece yerdeki eğim sonucu bozmaz.
+    acc_ref_g = math.hypot(math.sin(th), math.cos(th) + acc_bias)
 
-    h_meas, h_prev, vz_est = 0.0, 0.0, 0.0
-    ground_count = 0             # art arda kaç ölçüm "yerdeyim" dedi
     airborne = False
     took_off = False
     motor_cut = False
@@ -267,40 +360,59 @@ def simulate(rocket: Rocket, cfg: dict, hover_h=1.0, wind_n=0.4, init_tilt=5.0,
         step = rocket.servo_rate * phys_dt
         vane_act += max(-step, min(step, vane_cmd - vane_act))
 
+        now_ms = int(t * 1000)
+
         # ---- Mesafe sensörü (30 Hz) ----
         if t >= next_tof:
             next_tof += tof_dt
-            cos_t = max(0.3, math.cos(th))
-            h_prev = h_meas
-            h_meas = z / cos_t + rng.normal(0, 0.004)
-            raw_v = (h_meas - h_prev) / tof_dt
-            vz_est += 0.35 * (raw_v - vz_est)  # gürültüyü yumuşat
-            ground_count = ground_count + 1 if h_meas < 0.012 else 0
+            sensor_alive = tof_loss_t is None or t < tof_loss_t
+            if sensor_alive:
+                # Sensör eğik bakınca daha uzun ölçer; yerdeyken TOF_GROUND_OFFSET_MM okur.
+                slant = z / max(0.3, math.cos(th))
+                raw_mm = round(slant * 1000 + cfg["TOF_GROUND_OFFSET_MM"] + rng.normal(0, 4))
+                c = math.cos(math.radians(tilt_est))
+                height_est.add_sample(max(0, raw_mm), c, now_ms)
 
         # ---- Kontrol döngüsü (250 Hz) - firmware ile aynı ----
         if t >= next_ctrl:
             next_ctrl += ctrl_dt
             gyro = math.degrees(om) + gyro_bias + rng.normal(0, 0.3)
             ax_s = acc_bx / G + rng.normal(0, 0.02)    # gövde X eksenindeki kuvvet (g)
-            az_s = acc_bz / G + rng.normal(0, 0.02)
+            az_s = acc_bz / G + acc_bias + rng.normal(0, 0.02)
             flying = throttle_cmd > cfg["ACCEL_OFF_THROTTLE"]
             tilt_est = filt.update(gyro, ax_s, az_s, ctrl_dt, use_accel=not flying)
+            acc_vert = (az_s * math.cos(math.radians(tilt_est)) - acc_ref_g) * 9.81
+            height_est.predict(acc_vert, ctrl_dt)
 
             u = pitch_pid.update(-tilt_est, gyro, ctrl_dt, integrate=flying)
             next_vane = max(-max_vane, min(max_vane, u))
 
             if not motor_cut:
-                tgt = target_height(t, hover_h)
-                if t < 0.5:
-                    throttle_cmd = 0.0
-                elif took_off and t > 6.0 and tgt < 0.10 and ground_count >= 3:
-                    # İniş aşamasında sensör art arda 3 kez (~0,1 s) "yerdeyim" dedi.
-                    # Tek ölçüme güvenmiyoruz: gürültü yüzünden erken kesip roketi düşürebilir.
-                    motor_cut = True
-                    events.append((t, "İniş algılandı - motor kapatıldı"))
+                # --- roket/src/main.cpp: updateAltHold() ile aynı ---
+                pilot_m = pilot_target(t, hover_h)
+                was_landed = alt.landed
+                if height_est.fresh(now_ms):
+                    if blind:
+                        alt.resync_target(height_est.height_m)
+                        blind = False
+                    thr = alt.update(pilot_m, height_est, ctrl_dt)
+                elif alt.landed:
+                    thr = 0.0
                 else:
-                    thr = alt.update(tgt, h_meas, vz_est, ctrl_dt, airborne)
-                    throttle_cmd = max(0.0, min(thr_limit, thr))
+                    if not blind:
+                        blind = True
+                        blind_descent.start(height_est.height_m, height_est.vz,
+                                            alt.learned_hover(), now_ms)
+                        events.append((t, "Mesafe sensörü kayboldu - KÖR İNİŞ"))
+                    if blind_descent.expired(now_ms):
+                        motor_cut = True
+                        events.append((t, "Kör iniş süresi doldu - motor kesildi"))
+                        thr = 0.0
+                    else:
+                        thr = blind_descent.update(acc_vert, ctrl_dt)
+                throttle_cmd = max(0.0, min(thr_limit, thr))
+                if alt.landed and not was_landed and took_off:
+                    events.append((t, "İniş algılandı - motor durdu"))
             else:
                 throttle_cmd = 0.0
 
@@ -312,7 +424,7 @@ def simulate(rocket: Rocket, cfg: dict, hover_h=1.0, wind_n=0.4, init_tilt=5.0,
         if i % 10 == 0:
             log["t"].append(t)
             log["z"].append(z)
-            log["target"].append(max(0.0, target_height(t, hover_h)))
+            log["target"].append(max(0.0, alt.target_m))
             log["tilt"].append(math.degrees(th))
             log["tilt_est"].append(tilt_est)
             log["vane"].append(vane_act)
@@ -426,6 +538,8 @@ def main():
     p.add_argument("--ruzgar", type=float, default=0.4, help="rüzgâr darbesi kuvveti (N)")
     p.add_argument("--egim", type=float, default=5.0, help="kalkıştaki başlangıç eğimi (°)")
     p.add_argument("--tohum", type=int, default=1, help="rastgele gürültü tohumu")
+    p.add_argument("--sensor-kaybi", type=float, default=None, metavar="SANIYE",
+                   help="mesafe sensörü bu saniyede bozulsun (kontrollü iniş testi)")
     p.add_argument("--gaz-limit", type=float, default=None,
                    help="config.h'deki THROTTLE_LIMIT yerine bunu kullan (0-1000)")
     p.add_argument("--cikti", default="simulasyon.png", help="grafik dosyası")
@@ -438,7 +552,8 @@ def main():
         cfg["THROTTLE_LIMIT"] = args.gaz_limit
     rocket = Rocket(mass=args.kutle, max_thrust_kg=args.itki)
     log, result = simulate(rocket, cfg, hover_h=args.yukseklik, wind_n=args.ruzgar,
-                           init_tilt=args.egim, seed=args.tohum)
+                           init_tilt=args.egim, seed=args.tohum,
+                           tof_loss_t=args.sensor_kaybi)
     ok = report(result, cfg, rocket)
     if not args.grafiksiz:
         plot(log, args.cikti, args.goster)

@@ -60,3 +60,43 @@ constexpr int ESC_MAX_US = 2000;
 
 // Test aşamasında gazı sınırlamak için (0..1000). Önce düşük tut!
 constexpr int THROTTLE_LIMIT = 700;
+
+// ---------- Yükseklik tutma (kumandada MODE anahtarı açıkken) ----------
+// Roketin havada asılı kaldığı gaz. Bağlı testte ölç: gazı yavaşça artır,
+// roket ağırlığını tam taşıdığı anda kumanda ekranındaki gazı buraya yaz.
+// Tam doğru olmasa da olur, kod uçarken kendisi düzeltir (integral).
+constexpr int HOVER_THROTTLE = 600;
+
+// Yükseklik PID'i. Çıkış birimi: gaz (0..1000), hata birimi: metre.
+constexpr float ALT_KP = 350.0f, ALT_KI = 150.0f, ALT_KD = 250.0f;
+constexpr float ALT_I_LIMIT = 200.0f;
+
+constexpr float ALT_MAX_M = 1.5f;          // pot en üstteyken hedef yükseklik
+constexpr float ALT_CLIMB_RATE = 0.5f;     // m/s, en hızlı yükselme
+constexpr float ALT_DESCENT_RATE = 0.25f;  // m/s, en hızlı alçalma
+constexpr float ALT_SLOW_HEIGHT = 0.20f;   // bu yüksekliğin altında...
+constexpr float ALT_SLOW_RATE = 0.08f;     // ...bu kadar yavaş alçal (yumuşak iniş)
+constexpr float ALT_LAND_PILOT_M = 0.05f;    // pot bunun altındaysa: in
+constexpr float ALT_TAKEOFF_PILOT_M = 0.10f; // yerdeyken pot bunun üstüne çıkınca: kalk
+
+// İniş algılama: sensör art arda ALT_GROUND_SAMPLES kez ALT_GROUND_M'den alçak
+// ölçerse roket yerde sayılır ve motor durur.
+constexpr float ALT_GROUND_M = 0.012f;
+constexpr int   ALT_GROUND_SAMPLES = 3;
+
+// Roket yerde dik dururken VL53L1X'in okuduğu mesafe (mm). imu_test modunda
+// "tof_mm" değerine bakıp buraya yaz. YANLIŞ OLURSA İNİŞ ALGILANMAZ!
+constexpr int TOF_GROUND_OFFSET_MM = 0;
+
+// Yükseklik tahmini: her mesafe ölçümünde tahminin ne kadar düzeltileceği.
+// Büyük = sensöre daha çok güven (daha gürültülü), küçük = ivmeölçere daha çok güven.
+constexpr float ALT_EST_ALPHA = 0.35f, ALT_EST_BETA = 0.10f;
+
+// Sensör bu kadar süre ölçüm veremezse "kör iniş" başlar: düşüş hızı
+// ivmeölçerden hesaplanır ve roket sabit hızla alçalır.
+constexpr uint32_t ALT_SENSOR_TIMEOUT_MS = 200;
+constexpr float ALT_BLIND_RATE = 0.25f;     // m/s, kör inişte alçalma hızı
+constexpr float ALT_BLIND_KP = 150.0f, ALT_BLIND_KI = 120.0f;  // hız kontrolü
+// Kör iniş süresi = (son yükseklik + yükselirken bozulduysa ekstra yol) / ALT_BLIND_RATE
+// + bu kadar pay (s). Süre dolunca motor kesilir.
+constexpr float ALT_BLIND_EXTRA_S = 3.5f;

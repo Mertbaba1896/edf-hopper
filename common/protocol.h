@@ -14,7 +14,8 @@ struct __attribute__((packed)) ControlPacket {
   uint32_t magic;     // PROTO_MAGIC olmalı
   uint32_t seq;       // her pakette 1 artar
   uint8_t  armed;     // 1 = motor çalışabilir, 0 = motor KAPALI
-  uint16_t throttle;  // gaz: 0..1000
+  uint16_t throttle;  // gaz: 0..1000 (yükseklik modunda: hedef yükseklik oranı)
+  uint8_t  alt_mode;  // 1 = yükseklik tutma modu, 0 = elle gaz
 };
 
 // Roketin durumları
@@ -33,6 +34,8 @@ struct __attribute__((packed)) StatusPacket {
   int16_t  pitch_cdeg;  // eğim, derecenin 100 katı
   int16_t  roll_cdeg;
   uint16_t height_mm;   // yere uzaklık (0 = ölçüm yok)
+  uint8_t  alt_mode;    // 1 = yükseklik tutma modunda uçuyor
+  uint16_t target_mm;   // yükseklik modunda hedef yükseklik
 };
 
 enum FailReason : uint8_t {
@@ -40,4 +43,5 @@ enum FailReason : uint8_t {
   FAIL_LINK_LOST  = 1,  // kumanda sinyali kesildi
   FAIL_TILT       = 2,  // roket çok fazla yattı
   FAIL_IMU        = 3,  // sensör okunamadı
+  FAIL_TOF        = 4,  // yükseklik modunda mesafe sensörü kayboldu
 };

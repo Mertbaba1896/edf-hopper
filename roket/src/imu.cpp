@@ -6,6 +6,7 @@
 namespace {
 constexpr uint8_t MPU_ADDR = 0x68;
 constexpr float GYRO_LSB_PER_DPS = 65.5f;  // ±500 °/s ayarında
+constexpr float ACC_LSB_PER_G = 4096.0f;   // ±8 g ayarında
 constexpr float RAD2DEG = 57.2957795f;
 }  // namespace
 
@@ -91,5 +92,7 @@ bool Imu::update(float dt, bool use_accel) {
   att_.pitch_rate = pitch_rate;
   att_.roll_rate = roll_rate;
   att_.yaw_rate = yaw_rate;
+  att_.acc_z_g = fz / ACC_LSB_PER_G;
+  att_.acc_norm_g = sqrtf(fx * fx + fy * fy + fz * fz) / ACC_LSB_PER_G;
   return true;
 }

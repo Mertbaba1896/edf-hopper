@@ -9,6 +9,8 @@ struct Attitude {
   float pitch_rate; // derece/saniye
   float roll_rate;
   float yaw_rate;   // kendi ekseni etrafında dönme hızı
+  float acc_z_g;    // burun yönündeki ivme (g). Dururken ~1, yerçekimi dahil
+  float acc_norm_g; // toplam ivme büyüklüğü (g). Dururken eğimden bağımsız ~1
 };
 
 class Imu {

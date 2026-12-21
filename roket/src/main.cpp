@@ -9,6 +9,7 @@
 #include <VL53L1X.h>
 #include <Wire.h>
 
+#include "alt_hold.h"
 #include "config.h"
 #include "imu.h"
 #include "pid.h"
@@ -27,7 +28,10 @@ namespace {
 Imu imu;
 VL53L1X tof;
 bool tof_ok = false;
-uint16_t height_mm = 0;
+uint16_t tof_raw_mm = 0;   // sensörün son ham ölçümü
+HeightEstimator height_est;
+float acc_ref_g = 1.0f;      // yerde dururken ölçülen ivme (ivmeölçer hatasını yok eder)
+bool acc_ref_init = false;
 
 Servo servos[4];
 Pid pitch_pid(PITCH_KP, PITCH_KI, PITCH_KD, I_LIMIT);
@@ -42,6 +46,10 @@ FailReason fail_reason = FAIL_NONE;
 bool need_arm_reset = true;  // açılışta kumanda ARM konumundaysa önce kapatılmalı
 int motor_throttle = 0;      // 0..1000
 uint32_t status_seq = 0;
+AltHold alt_hold;
+bool alt_mode = false;       // ARM anında kumandadaki MODE anahtarına göre sabitlenir
+bool blind = false;          // kör iniş yapılıyor mu
+BlindDescent blind_descent;
 #endif
 
 // ---------------------------------------------------------------------------
@@ -82,11 +90,37 @@ void computeControl(const Attitude& a, float dt, bool integrate) {
   vane_deg[3] = u_roll - u_yaw;   // D
 }
 
-void readHeight() {
+// Dikey ivme (m/s², yukarı artı, yerçekimi çıkarılmış). Roket az eğikken geçerli.
+float verticalAccel(const Attitude& a) {
+  float c = cosf(a.pitch_deg * DEG_TO_RAD) * cosf(a.roll_deg * DEG_TO_RAD);
+  return (a.acc_z_g * c - acc_ref_g) * 9.81f;
+}
+
+// Roket yerde dururken ivmeölçerin "1 g" değerini öğren (yavaş ortalama).
+// Toplam ivmeyi kullanıyoruz ki roket yerde biraz eğik dursa da doğru öğrensin.
+void learnAccRef(const Attitude& a) {
+  if (!acc_ref_init) {
+    acc_ref_g = a.acc_norm_g;
+    acc_ref_init = true;
+  }
+  acc_ref_g += 0.01f * (a.acc_norm_g - acc_ref_g);
+}
+
+void readHeight(const Attitude& a, float dt) {
+  height_est.predict(verticalAccel(a), dt);
   if (tof_ok && tof.dataReady()) {
     uint16_t mm = tof.read(false);
-    height_mm = (tof.ranging_data.range_status == VL53L1X::RangeValid) ? mm : 0;
+    if (tof.ranging_data.range_status == VL53L1X::RangeValid) {
+      tof_raw_mm = mm;
+      float c = cosf(a.pitch_deg * DEG_TO_RAD) * cosf(a.roll_deg * DEG_TO_RAD);
+      height_est.addSample(mm, c, millis());
+    }
   }
+}
+
+uint16_t heightMm() {
+  if (!height_est.fresh(millis())) return 0;
+  return (uint16_t)constrain(height_est.height() * 1000.0f, 0.0f, 65535.0f);
 }
 
 #if defined(MODE_FLIGHT)
@@ -105,7 +139,40 @@ void failsafe(FailReason why) {
   need_arm_reset = true;
 }
 
-void updateStateMachine(const Attitude& a) {
+// Yükseklik modunda gazı hesaplar.
+void updateAltHold(const ControlPacket& cmd, const Attitude& a, float dt) {
+  uint32_t now = millis();
+  float pilot_m = cmd.throttle / 1000.0f * ALT_MAX_M;
+
+  if (height_est.fresh(now)) {
+    if (blind) {
+      Serial.println("Mesafe sensoru geri geldi");
+      alt_hold.resyncTarget(height_est.height());
+      blind = false;
+    }
+    setMotor((int)alt_hold.update(pilot_m, height_est, dt));
+    return;
+  }
+
+  // Mesafe sensörü kayboldu. Zaten yerdeysek motor kapalı kalsın.
+  if (alt_hold.landed()) {
+    setMotor(0);
+    return;
+  }
+  // Havadaysak: kör iniş.
+  if (!blind) {
+    blind = true;
+    blind_descent.start(height_est.height(), height_est.vz(), alt_hold.learnedHover(), now);
+    Serial.println("!!! Mesafe sensoru kayboldu, KOR INIS");
+  }
+  if (blind_descent.expired(now)) {
+    failsafe(FAIL_TOF);
+  } else {
+    setMotor((int)blind_descent.update(verticalAccel(a), dt));
+  }
+}
+
+void updateStateMachine(const Attitude& a, float dt) {
   ControlPacket cmd;
   uint32_t age_ms;
   bool has = radio::latest(&cmd, &age_ms);
@@ -123,6 +190,7 @@ void updateStateMachine(const Attitude& a) {
   switch (state) {
     case STATE_DISARMED:
       setMotor(0);
+      learnAccRef(a);
       if (link_ok && cmd.armed && !need_arm_reset) {
         if (cmd.throttle > ARM_MAX_THROTTLE) {
           Serial.println("ARM reddedildi: once gazi sifira indir");
@@ -130,10 +198,19 @@ void updateStateMachine(const Attitude& a) {
         } else if (tilt > ARM_MAX_TILT_DEG) {
           Serial.println("ARM reddedildi: roket dik degil");
           need_arm_reset = true;
+        } else if (cmd.alt_mode && !height_est.fresh(millis())) {
+          Serial.println("ARM reddedildi: yukseklik modu icin mesafe sensoru calismiyor");
+          need_arm_reset = true;
         } else {
-          Serial.println("ARMED - motor calisabilir!");
+          // Mod, ARM anında sabitlenir. Uçarken MODE anahtarı değişse de etkilemez:
+          // yoksa pot'un anlamı (gaz <-> yükseklik) havada birden değişirdi.
+          alt_mode = cmd.alt_mode;
+          Serial.printf("ARMED - motor calisabilir! Mod: %s\n",
+                        alt_mode ? "YUKSEKLIK TUTMA" : "ELLE GAZ");
           pitch_pid.reset();
           roll_pid.reset();
+          alt_hold.reset();
+          blind = false;
           state = STATE_ARMED;
         }
       }
@@ -144,8 +221,10 @@ void updateStateMachine(const Attitude& a) {
         failsafe(FAIL_LINK_LOST);
       } else if (tilt > CRASH_TILT_DEG) {
         failsafe(FAIL_TILT);
-      } else {
+      } else if (!alt_mode) {
         setMotor(cmd.throttle);
+      } else {
+        updateAltHold(cmd, a, dt);
       }
       break;
 
@@ -163,7 +242,9 @@ void sendStatus(const Attitude& a) {
   st.reason = fail_reason;
   st.pitch_cdeg = (int16_t)(a.pitch_deg * 100);
   st.roll_cdeg = (int16_t)(a.roll_deg * 100);
-  st.height_mm = height_mm;
+  st.height_mm = heightMm();
+  st.alt_mode = alt_mode;
+  st.target_mm = (uint16_t)constrain(alt_hold.target() * 1000.0f, 0.0f, 65535.0f);
   radio::sendStatus(st);
 }
 #endif
@@ -243,13 +324,16 @@ void loop() {
     return;
   }
   const Attitude& a = imu.attitude();
-  readHeight();
+#if !defined(MODE_FLIGHT)
+  learnAccRef(a);  // test modlarında motor hiç çalışmaz, hep öğrenebiliriz
+#endif
+  readHeight(a, dt);
 
 #if defined(MODE_SERVO_TEST)
   computeControl(a, dt, false);
   writeServos();
 #elif defined(MODE_FLIGHT)
-  updateStateMachine(a);
+  updateStateMachine(a, dt);
   if (state == STATE_ARMED) {
     // İntegrali sadece roket gerçekten itki üretirken biriktir.
     computeControl(a, dt, flying);
@@ -267,14 +351,17 @@ void loop() {
   // grafik olarak da görebilirsin.
   if (millis() - last_print_ms >= 50) {
     last_print_ms = millis();
-    Serial.printf("pitch:%.1f roll:%.1f yawrate:%.0f height_mm:%u",
-                  a.pitch_deg, a.roll_deg, a.yaw_rate, height_mm);
+    Serial.printf("pitch:%.1f roll:%.1f yawrate:%.0f tof_mm:%u height_mm:%u",
+                  a.pitch_deg, a.roll_deg, a.yaw_rate, tof_raw_mm, heightMm());
 #if !defined(MODE_IMU_TEST)
     Serial.printf(" A:%.1f B:%.1f C:%.1f D:%.1f",
                   vane_deg[0], vane_deg[1], vane_deg[2], vane_deg[3]);
 #endif
 #if defined(MODE_FLIGHT)
     Serial.printf(" state:%d gaz:%d", state, motor_throttle);
+    if (state == STATE_ARMED && alt_mode) {
+      Serial.printf(" hedef_mm:%.0f", alt_hold.target() * 1000.0f);
+    }
 #endif
     Serial.println();
   }

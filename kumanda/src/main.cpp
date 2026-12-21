@@ -3,8 +3,12 @@
 // Parçalar:
 //   - ARM anahtarı (aç/kapa switch): açıkken motor çalışabilir
 //   - KILL düğmesi (büyük kırmızı buton): basınca motor anında kesilir
-//   - Gaz potansiyometresi (10k): motor gücü
+//   - MODE anahtarı (aç/kapa switch): açıkken YÜKSEKLİK TUTMA modu
+//   - Gaz potansiyometresi (10k): elle modda motor gücü,
+//     yükseklik modunda hedef yükseklik (en alt = in, en üst = 1,5 m)
 //   - LED: roketle bağlantı durumu
+//
+// Mod, ARM anahtarını açtığın anda seçilir. Uçarken MODE'u değiştirmek etkisizdir.
 //
 // Güvenlik: Kumanda saniyede 50 paket gönderir. Roket 0,2 saniye paket
 // alamazsa (pil bitti, menzil dışı, kablo koptu) motoru kendisi keser.
@@ -20,6 +24,7 @@
 // ---------- Pinler ----------
 constexpr int PIN_ARM_SWITCH = 32;  // diğer ucu GND'ye. Kapalı devre = ARM
 constexpr int PIN_KILL_BTN   = 27;  // diğer ucu GND'ye
+constexpr int PIN_MODE_SWITCH = 33; // diğer ucu GND'ye. Kapalı devre = YÜKSEKLİK modu
 constexpr int PIN_THROTTLE   = 34;  // potun orta bacağı. Kenarlar 3.3V ve GND
 constexpr int PIN_LED        = 2;   // çoğu kartta dahili LED
 
@@ -78,6 +83,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_ARM_SWITCH, INPUT_PULLUP);
   pinMode(PIN_KILL_BTN, INPUT_PULLUP);
+  pinMode(PIN_MODE_SWITCH, INPUT_PULLUP);
   pinMode(PIN_LED, OUTPUT);
   analogReadResolution(12);
 
@@ -102,6 +108,7 @@ void loop() {
   static uint32_t last_print = 0;
 
   bool arm_switch = digitalRead(PIN_ARM_SWITCH) == LOW;
+  bool alt_switch = digitalRead(PIN_MODE_SWITCH) == LOW;
   if (digitalRead(PIN_KILL_BTN) == LOW) killed = true;
   if (!arm_switch) killed = false;  // KILL'den çıkmak için ARM'ı kapatıp aç
 
@@ -112,6 +119,7 @@ void loop() {
     p.seq = seq++;
     p.armed = (arm_switch && !killed) ? 1 : 0;
     p.throttle = p.armed ? readThrottle() : 0;
+    p.alt_mode = alt_switch ? 1 : 0;
     esp_now_send(kBroadcast, reinterpret_cast<const uint8_t*>(&p), sizeof(p));
   }
 
@@ -134,12 +142,15 @@ void loop() {
   if (millis() - last_print >= 200) {
     last_print = millis();
     if (connected) {
-      Serial.printf("Roket: %s neden:%d pitch:%.1f roll:%.1f yukseklik:%umm | ARM:%d KILL:%d gaz:%d\n",
+      Serial.printf("Roket: %s neden:%d pitch:%.1f roll:%.1f yukseklik:%umm",
                     stateName(st.state), st.reason, st.pitch_cdeg / 100.0f,
-                    st.roll_cdeg / 100.0f, st.height_mm, arm_switch, killed, readThrottle());
+                    st.roll_cdeg / 100.0f, st.height_mm);
+      if (st.state == STATE_ARMED && st.alt_mode) Serial.printf(" hedef:%umm", st.target_mm);
+      Serial.printf(" | ARM:%d KILL:%d MOD:%s pot:%d\n", arm_switch, killed,
+                    alt_switch ? "YUKSEKLIK" : "ELLE", readThrottle());
     } else {
-      Serial.printf("Roket baglantisi YOK | ARM:%d KILL:%d gaz:%d\n",
-                    arm_switch, killed, readThrottle());
+      Serial.printf("Roket baglantisi YOK | ARM:%d KILL:%d MOD:%s pot:%d\n",
+                    arm_switch, killed, alt_switch ? "YUKSEKLIK" : "ELLE", readThrottle());
     }
   }
 }

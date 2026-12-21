@@ -14,6 +14,7 @@ edf-hopper/
 │       ├── main.cpp    # ana program
 │       ├── imu.*       # MPU6050'den eğim açısı hesaplama
 │       ├── pid.h       # PID denetleyici
+│       ├── alt_hold.h  # yükseklik tutma, yükseklik tahmini, kör iniş
 │       └── radio.*     # kumandayla ESP-NOW haberleşmesi
 ├── kumanda/            # elde tutulan ikinci ESP32
 │   └── src/main.cpp
@@ -72,6 +73,7 @@ MPU6050 kartının üstünde X ve Y okları basılıdır. Kanatçıkları bu okl
 |---|---|
 | ARM anahtarı (aç/kapa switch) | GPIO 32 ↔ GND |
 | KILL düğmesi (büyük kırmızı buton) | GPIO 27 ↔ GND |
+| MODE anahtarı (aç/kapa switch) | GPIO 33 ↔ GND (açık = yükseklik tutma modu) |
 | Gaz potansiyometresi (10k) | kenar bacaklar: 3.3V ve GND, orta bacak: GPIO 34 |
 | LED | Kartın dahili LED'i (GPIO 2), ek parça gerekmez |
 
@@ -87,7 +89,7 @@ Sadece ESP32 + MPU6050 (+ istersen VL53L1X) bağlı olsun.
 2. Açılışta 1-2 saniye kartı **kıpırdatma** (jiroskop kalibre ediliyor).
 3. Ekranda şuna benzer satırlar akmalı:
    ```
-   pitch:0.3 roll:-0.1 yawrate:0 height_mm:412
+   pitch:0.3 roll:-0.1 yawrate:0 tof_mm:52 height_mm:52
    ```
 4. **Yön kontrolü (önemli!):**
    - Kartın burnunu (üst ucunu) **+X okunun gösterdiği yöne** yatır → `pitch` **artı** olmalı.
@@ -95,6 +97,11 @@ Sadece ESP32 + MPU6050 (+ istersen VL53L1X) bağlı olsun.
    - Kartı kendi ekseni etrafında çevir → `yawrate` değişmeli.
 
    Dik dururken pitch ve roll 0'a yakın değilse sensör eğik monte edilmiş demektir.
+5. **Mesafe sensörü ayarı (yükseklik tutma için şart):** VL53L1X takılıyken roketi yere
+   dik koy ve `tof_mm` değerine bak. Bu sayıyı `config.h` içindeki `TOF_GROUND_OFFSET_MM`
+   satırına yaz ve tekrar yükle. Artık roket yerdeyken `height_mm` 0'a yakın olmalı.
+   Elinle kaldırınca gerçek yüksekliği göstermeli.
+   **Bu ayar yanlış olursa roket iniş yaptığını anlamaz!**
 
 💡 Arduino IDE'deki **Serial Plotter** bu çıktıyı canlı grafik olarak gösterir. Çok faydalı.
 
@@ -147,6 +154,35 @@ Sıra:
 1. Gaz sıfır, ARM'ı aç.
 2. Gazı yavaşça artır. Roket kalkmaya yakın olsun ama kalkmasın.
 3. Roketi elinle hafifçe it (eldivenle, pervaneden uzaktan). Düzeltiyor mu?
+4. Roketin ağırlığını tam taşıdığı gazı not al (kumandanın ekranında `pot` değeri) ve
+   `config.h` içindeki `HOVER_THROTTLE` satırına yaz. Yükseklik tutma bu değerden başlar.
+
+---
+
+## Adım 5: Yükseklik tutma
+
+Kumandadaki **MODE anahtarını açınca** gaz potu artık motor gücünü değil,
+**hedef yüksekliği** belirler:
+
+| Pot | Ne olur |
+|---|---|
+| En altta | Roket yerde bekler / iner ve motoru kendisi durdurur |
+| Biraz yukarı (%7 üstü) | Kalkar |
+| Ortada | ~0,75 m'de asılı kalır |
+| En üstte | `ALT_MAX_M` (1,5 m) yüksekliğe çıkar |
+
+- Roket hedefe birden zıplamaz, yumuşakça çıkar ve iner. Yere 20 cm kala yavaşlar
+  (`ALT_SLOW_HEIGHT`), yere değdiğini algılayınca motoru durdurur.
+- Mod, **ARM anahtarını açtığın anda** seçilir. Uçarken MODE'u değiştirmek bir şey yapmaz.
+  Böylece pot'un anlamı havada birden değişmez.
+- Yükseklik modunda ARM için mesafe sensörünün çalışıyor olması gerekir.
+- **Mesafe sensörü uçarken bozulursa** roket "kör iniş" yapar: Düşüş hızını ivmeölçerden
+  hesaplar ve saniyede 25 cm ile alçalır. Süre dolunca motoru keser. Simülasyonda 49
+  farklı denemenin hepsinde yumuşak indi.
+
+Önce bağlı test standında dene: pot'u biraz kaldır, roket ipler el verdiği kadar yükselip
+orada durmaya çalışmalı. Yükseklik inip çıkıyorsa (salınım) `ALT_KP`'yi azalt ya da
+`ALT_KD`'yi artır.
 
 ---
 
@@ -165,10 +201,11 @@ Her değişiklikten sonra not al. Neyin işe yaradığını unutmak çok kolay.
 
 ## Simülasyon: roketi uçurmadan önce bilgisayarda dene
 
-`sim/inis_simulasyonu.py` roketi bilgisayarda uçurur. Roket kalkar, 1 metreye çıkar,
-havada durur, rüzgâr darbesi yer, sonra yavaşça inip motoru keser.
+`sim/inis_simulasyonu.py` roketi bilgisayarda uçurur. Simüle edilen pilot yükseklik
+modunda pot'u kaldırır, roket 1 metreye çıkar, havada durur, rüzgâr darbesi yer, sonra pilot
+pot'u indirir ve roket kendi kendine inip motoru durdurur.
 
-- Eğim kontrolü roketteki kodla **aynı mantıkla** çalışır.
+- Eğim kontrolü ve yükseklik tutma (`alt_hold.h`) roketteki kodun **birebir kopyasıdır**.
 - PID değerleri ve sınırlar **doğrudan `roket/src/config.h` dosyasından okunur**.
   Yani config.h'yi değiştir, simülasyonu çalıştır, roketin devrilip devrilmediğini gör.
 - Sensör gürültüsü, servo hızı, motor gecikmesi ve kaymış ağırlık merkezi de hesaba katılır.
@@ -180,6 +217,7 @@ python inis_simulasyonu.py                       # varsayılan senaryo
 python inis_simulasyonu.py --ruzgar 1.0          # daha güçlü rüzgâr
 python inis_simulasyonu.py --kutle 0.7           # roket daha ağır olursa?
 python inis_simulasyonu.py --gaz-limit 900       # THROTTLE_LIMIT'i dene
+python inis_simulasyonu.py --sensor-kaybi 4      # 4. saniyede mesafe sensörü bozulsun
 python inis_simulasyonu.py --goster              # grafiği pencerede aç
 ```
 
@@ -201,6 +239,11 @@ bölümüne yaz. Ne kadar gerçeğe yakın olursa simülasyon o kadar işe yarar
 3. **Roket yana kayıyor (1-3 m).** Kod sadece eğimi düzeltiyor, roketin nerede olduğunu
    bilmiyor. Bunu çözmek için ileride bir "optical flow" (yere bakan kamera) sensörü gerekir.
 4. **Çok güçlü rüzgâr (≈1,5 N) roketi deviriyor.** Kanatçıkların gücü sınırlı. Rüzgârlı havada uçurma.
+5. **Mesafe sensörü saniyede sadece 30 ölçüm yapıyor, hız tahmini gecikiyordu.** Düzeltme:
+   Yükseklik ve hız, ivmeölçerle (saniyede 250 ölçüm) birleştirilerek hesaplanıyor.
+   İniş hızı 0,3 m/s'den 0,16 m/s'ye düştü.
+6. **Mesafe sensörü uçarken bozulursa roket düşüyordu (4,9 m/s).** Düzeltme: kör iniş
+   (yukarıya bak). Şimdi en kötü durumda ~0,55 m/s.
 
 ---
 
@@ -210,7 +253,9 @@ bölümüne yaz. Ne kadar gerçeğe yakın olursa simülasyon o kadar işe yarar
 |---|---|
 | Kumanda sinyali 0,2 sn gelmez | Motor kesilir (FAILSAFE) |
 | Roket uçuşta 45°'den fazla yatar | Motor kesilir (FAILSAFE) |
-| Sensör okunamaz | Motor kesilir (FAILSAFE) |
+| Eğim sensörü okunamaz | Motor kesilir (FAILSAFE) |
+| Yükseklik modunda mesafe sensörü kaybolur | Kör iniş (0,25 m/s), süre dolunca motor kesilir |
+| Yükseklik modunda mesafe sensörü yokken ARM denenir | Reddedilir |
 | Gaz açıkken ARM denenir | Reddedilir |
 | Roket eğikken ARM denenir | Reddedilir |
 | Açılışta ARM anahtarı açık | Önce kapatılması gerekir |
@@ -221,7 +266,7 @@ bölümüne yaz. Ne kadar gerçeğe yakın olursa simülasyon o kadar işe yarar
 ## Sonraki adımlar
 
 - [x] Bilgisayarda iniş simülasyonu
-- [ ] VL53L1X ile otomatik yükseklik tutma (simülasyondaki `AltitudeController`'ı firmware'e taşı)
-- [ ] Otomatik iniş: belli bir yüksekliğe çık, bekle, yavaşça in (simülasyonda çalışıyor)
+- [x] VL53L1X ile otomatik yükseklik tutma ve otomatik iniş
+- [ ] Tek tuşla otomatik görev: kalk, 1 m'de 5 sn bekle, in
 - [ ] Uçuş verilerini kaydetme ve simülasyonla karşılaştırma
 - [ ] Optical flow sensörü ile yana kaymayı önleme
