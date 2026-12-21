@@ -59,7 +59,7 @@ void Imu::calibrateGyro(int samples) {
   }
 }
 
-bool Imu::update(float dt) {
+bool Imu::update(float dt, bool use_accel) {
   int16_t ax, ay, az, gx, gy, gz;
   if (!readRaw(&ax, &ay, &az, &gx, &gy, &gz)) return false;
 
@@ -78,6 +78,10 @@ bool Imu::update(float dt) {
     att_.pitch_deg = acc_pitch;
     att_.roll_deg = acc_roll;
     first_ = false;
+  } else if (!use_accel) {
+    // Uçuşta: ivmeölçer motor itkisinden yanılır, sadece jiroskobu topla.
+    att_.pitch_deg += pitch_rate * dt;
+    att_.roll_deg  += roll_rate * dt;
   } else {
     // Tamamlayıcı filtre: jiroskop (hızlı ama kayar) + ivmeölçer (yavaş ama kaymaz)
     const float a = COMPLEMENTARY_ALPHA;

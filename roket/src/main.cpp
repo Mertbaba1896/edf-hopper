@@ -231,7 +231,12 @@ void loop() {
   float dt = (now_us - last_us) * 1e-6f;
   last_us = now_us;
 
-  if (!imu.update(dt)) {
+#if defined(MODE_FLIGHT)
+  bool flying = state == STATE_ARMED && motor_throttle > ACCEL_OFF_THROTTLE;
+#else
+  bool flying = false;
+#endif
+  if (!imu.update(dt, !flying)) {
 #if defined(MODE_FLIGHT)
     failsafe(FAIL_IMU);
 #endif
@@ -247,7 +252,7 @@ void loop() {
   updateStateMachine(a);
   if (state == STATE_ARMED) {
     // İntegrali sadece roket gerçekten itki üretirken biriktir.
-    computeControl(a, dt, motor_throttle > 300);
+    computeControl(a, dt, flying);
     writeServos();
   } else {
     centerServos();

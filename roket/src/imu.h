@@ -15,7 +15,8 @@ class Imu {
  public:
   bool begin();
   void calibrateGyro(int samples = 500);  // açılışta roket HAREKETSİZ olmalı
-  bool update(float dt);                  // false = sensör okunamadı
+  // use_accel=false: sadece jiroskop (motor itki üretirken kullanılır)
+  bool update(float dt, bool use_accel = true);  // false = sensör okunamadı
   const Attitude& attitude() const { return att_; }
 
  private:

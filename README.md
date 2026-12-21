@@ -15,8 +15,10 @@ edf-hopper/
 │       ├── imu.*       # MPU6050'den eğim açısı hesaplama
 │       ├── pid.h       # PID denetleyici
 │       └── radio.*     # kumandayla ESP-NOW haberleşmesi
-└── kumanda/            # elde tutulan ikinci ESP32
-    └── src/main.cpp
+├── kumanda/            # elde tutulan ikinci ESP32
+│   └── src/main.cpp
+└── sim/                # bilgisayarda kalkış/iniş simülasyonu (Python)
+    └── inis_simulasyonu.py
 ```
 
 ---
@@ -161,6 +163,47 @@ Her değişiklikten sonra not al. Neyin işe yaradığını unutmak çok kolay.
 
 ---
 
+## Simülasyon: roketi uçurmadan önce bilgisayarda dene
+
+`sim/inis_simulasyonu.py` roketi bilgisayarda uçurur. Roket kalkar, 1 metreye çıkar,
+havada durur, rüzgâr darbesi yer, sonra yavaşça inip motoru keser.
+
+- Eğim kontrolü roketteki kodla **aynı mantıkla** çalışır.
+- PID değerleri ve sınırlar **doğrudan `roket/src/config.h` dosyasından okunur**.
+  Yani config.h'yi değiştir, simülasyonu çalıştır, roketin devrilip devrilmediğini gör.
+- Sensör gürültüsü, servo hızı, motor gecikmesi ve kaymış ağırlık merkezi de hesaba katılır.
+
+```bash
+cd sim
+pip install -r requirements.txt
+python inis_simulasyonu.py                       # varsayılan senaryo
+python inis_simulasyonu.py --ruzgar 1.0          # daha güçlü rüzgâr
+python inis_simulasyonu.py --kutle 0.7           # roket daha ağır olursa?
+python inis_simulasyonu.py --gaz-limit 900       # THROTTLE_LIMIT'i dene
+python inis_simulasyonu.py --goster              # grafiği pencerede aç
+```
+
+Kendi roketinin ölçülerini (kütle, boy, fan itkisi) dosyanın başındaki `Rocket`
+bölümüne yaz. Ne kadar gerçeğe yakın olursa simülasyon o kadar işe yarar.
+
+![Örnek simülasyon](sim/ornek_grafik.png)
+
+### Simülasyonun bulduğu önemli şeyler
+
+1. **Uçuşta ivmeölçer yanılıyor.** Motor itki üretirken ivmeölçer itkiyi "aşağı" sanıyor
+   ve roket 12° yatmış olsa bile eğimi 0° gösteriyor. İlk sürümde roket bu yüzden kör uçup
+   4 metre kayıyordu. Düzeltme: Gaz `ACCEL_OFF_THROTTLE` değerinin üstündeyken eğim
+   **sadece jiroskoptan** hesaplanıyor. Bu yüzden açılıştaki jiroskop kalibrasyonu sırasında
+   roketin kıpırdamaması çok önemli.
+2. **`THROTTLE_LIMIT = 700` serbest uçuş için az.** 0,6 kg'lık roket havada durmak için
+   ~640 gaz istiyor, kontrol için yedek güç kalmıyor. Bağlı testlerde 700 iyi. Serbest
+   uçuşta 900 civarına çıkar.
+3. **Roket yana kayıyor (1-3 m).** Kod sadece eğimi düzeltiyor, roketin nerede olduğunu
+   bilmiyor. Bunu çözmek için ileride bir "optical flow" (yere bakan kamera) sensörü gerekir.
+4. **Çok güçlü rüzgâr (≈1,5 N) roketi deviriyor.** Kanatçıkların gücü sınırlı. Rüzgârlı havada uçurma.
+
+---
+
 ## Güvenlik özellikleri
 
 | Durum | Ne olur |
@@ -177,7 +220,8 @@ Her değişiklikten sonra not al. Neyin işe yaradığını unutmak çok kolay.
 
 ## Sonraki adımlar
 
-- [ ] VL53L1X ile otomatik yükseklik tutma (gaz yerine "50 cm'de dur" komutu)
-- [ ] Otomatik iniş: belli bir yüksekliğe çık, bekle, yavaşça in
-- [ ] Uçuş verilerini kaydetme ve grafiğe dökme
-- [ ] Bilgisayarda iniş simülasyonu
+- [x] Bilgisayarda iniş simülasyonu
+- [ ] VL53L1X ile otomatik yükseklik tutma (simülasyondaki `AltitudeController`'ı firmware'e taşı)
+- [ ] Otomatik iniş: belli bir yüksekliğe çık, bekle, yavaşça in (simülasyonda çalışıyor)
+- [ ] Uçuş verilerini kaydetme ve simülasyonla karşılaştırma
+- [ ] Optical flow sensörü ile yana kaymayı önleme

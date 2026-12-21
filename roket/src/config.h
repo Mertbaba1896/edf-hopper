@@ -43,6 +43,10 @@ constexpr float I_LIMIT = 8.0f;
 // ---------- Döngü ----------
 constexpr int LOOP_HZ = 250;           // kontrol döngüsü saniyede 250 kez
 constexpr float COMPLEMENTARY_ALPHA = 0.98f;  // jiroskopa ne kadar güvenilsin
+// Gaz bundan yüksekken ivmeölçer kullanılmaz, eğim sadece jiroskoptan hesaplanır.
+// Neden: motor itki üretirken ivmeölçer itkiyi "aşağı" sanır ve roket yatmış olsa
+// bile eğimi sıfır gösterir (sim/ klasöründeki simülasyon bunu gösteriyor).
+constexpr int ACCEL_OFF_THROTTLE = 300;
 
 // ---------- Güvenlik ----------
 constexpr uint32_t LINK_TIMEOUT_MS = 200;   // bu kadar sinyal gelmezse motor kesilir
